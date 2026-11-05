@@ -5,7 +5,7 @@ namespace App\Services\Integrations;
 use App\Services\DTO\ApiResponse;
 use Illuminate\Support\Facades\Cache;
 
-class SiakangPenjadwalanService extends AbstractApiClient
+class SiakangPenjadwalanService extends SiakangApiClient
 {
     protected function serviceName(): string
     {
@@ -16,37 +16,74 @@ class SiakangPenjadwalanService extends AbstractApiClient
     {
         return [
             'base_url' => config('services.siakang.base_url'),
-            'auth_type' => 'token',
+            'auth_type' => 'bearer_login',
             'token' => config('services.siakang.token'),
+            'cf_clearance' => config('services.siakang.cf_clearance'),
             'connect_timeout' => 5,
             'timeout' => 15,
         ];
     }
 
     /**
-     * Ambil data penjadwalan dosen (cached).
+     * Ambil data penjadwalan dosen.
      *
-     * @param  array{semester?: string, nip?: string}  $params
+     * SWR dual-key: data (TTL 2 jam) + freshness flag (TTL 10 menit).
+     * Data per-NIP bersifat realtime, TTL lebih pendek dibanding data agregat.
+     *
+     * @param  array{semester: string, nip: string}  $params
      */
     public function getData(array $params = []): ApiResponse
     {
-        $cacheKey = 'siakang.penjadwalan.' . md5(json_encode($params));
+        $semester = trim((string) ($params['semester'] ?? request()->input('semester', '')));
+        $nip = trim((string) ($params['nip'] ?? ''));
 
-        if (Cache::has($cacheKey)) {
+        if (empty($semester) || empty($nip)) {
             return new ApiResponse(
-                success: true,
-                status: 200,
-                message: 'Data dari cache',
-                data: Cache::get($cacheKey),
+                success: false,
+                status: 422,
+                message: 'Parameter semester dan nip wajib ada untuk mengambil data penjadwalan dosen.',
+                data: [],
             );
         }
 
-        $response = $this->get('/rencana-studi/penjadwalan', $params);
+        $params['semester'] = $semester;
+        $params['nip'] = $nip;
 
-        if ($response->success) {
-            Cache::put($cacheKey, $response->data, now()->addMinutes(10));
+        $cacheKey     = 'siakang.penjadwalan.' . md5(json_encode($params));
+        $staleFlagKey = $cacheKey . '.fresh';
+
+        // 1. Cache ada — return segera, refresh jika stale
+        if (Cache::has($cacheKey)) {
+            $data = Cache::get($cacheKey);
+
+            if (!Cache::has($staleFlagKey) && function_exists('defer')) {
+                defer(function () use ($staleFlagKey, $nip, $semester) {
+                    // PHP tidak dapat menembus Cloudflare, jadi penarikan dialihkan ke
+                    // penarik Chromium lokal (lihat SourceRevalidator).
+                    app(\App\Services\Integrations\SourceRevalidator::class)->trigger('siakang.penjadwalan', [
+                        'nip' => $nip,
+                        'semester' => $semester,
+                    ]);
+
+                    Cache::put($staleFlagKey, true, now()->addMinutes((int) config('satudata.swr.fresh_minutes', 20)));
+                });
+            }
+
+            return new ApiResponse(success: true, status: 200, message: 'Data penjadwalan', data: $data);
         }
 
-        return $response;
+        // 2. Tidak ada cache: API tidak ditunggu di dalam request karena selalu
+        // ditantang Cloudflare. Penarikan dijadwalkan, halaman memakai apa yang ada.
+        app(\App\Services\Integrations\SourceRevalidator::class)->trigger('siakang.penjadwalan', [
+            'nip' => $nip,
+            'semester' => $semester,
+        ]);
+
+        return new ApiResponse(
+            success: false,
+            status: 404,
+            message: 'Penjadwalan belum tersedia; penarikan lewat penarik Chromium sedang dijadwalkan.',
+            data: [],
+        );
     }
 }

@@ -7,7 +7,9 @@ use App\Models\Mahasiswa;
 use App\Services\DTO\ApiResponse;
 use App\Services\Integrations\SiakangLulusanService;
 use App\Services\Integrations\SiakangMahasiswaAktifService;
+use App\Services\Integrations\SiakangMahasiswaService;
 use App\Services\Integrations\SimpegPegawaiService;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
@@ -18,6 +20,7 @@ class AkademikController extends Controller
         public SiakangMahasiswaAktifService $aktifService,
         public SiakangLulusanService        $lulusanService,
         public SimpegPegawaiService         $pegawaiService,
+        public SiakangMahasiswaService      $mahasiswaService,
     )
     {
     }
@@ -29,32 +32,68 @@ class AkademikController extends Controller
         $tahunMulai = $tahunNow - 8;
         $tahunSelesai = $tahunNow - 1;
 
-        try {
-            $peminatPerJalur = Mahasiswa::selectRaw('angkatan, count(*) as total')
-                ->whereBetween('angkatan', [$tahunMulai, $tahunSelesai])
-                ->groupBy('angkatan')
-                ->orderBy('angkatan', 'asc')
-                ->pluck('total', 'angkatan')
-                ->toArray();
+        [$peminatPerJalur, $chartPeminat] = Cache::remember("akademik_chart_peminat_{$tahunNow}", now()->addHours(12), function () use ($tahunMulai, $tahunSelesai) {
+            try {
+                $peminatPerJalur = Mahasiswa::selectRaw('angkatan, count(*) as total')
+                    ->whereBetween('angkatan', [$tahunMulai, $tahunSelesai])
+                    ->groupBy('angkatan')
+                    ->orderBy('angkatan', 'asc')
+                    ->pluck('total', 'angkatan')
+                    ->toArray();
 
-            $chartPeminat = [];
-            for ($tahun = $tahunMulai; $tahun <= $tahunSelesai; $tahun++) {
-                $chartPeminat[$tahun] = [
-                    'Seleksi Nasional' => Mahasiswa::where('angkatan', $tahun)
-                        ->whereIn('jalur_masuk_id', ['snbp', 'snbt', 'snmptn', 'sbmptn'])->count(),
-                    'Seleksi Mandiri' => Mahasiswa::where('angkatan', $tahun)
-                        ->whereIn('jalur_masuk_id', ['sm', 'ujian-mandiri', 'smmptn-barat', 'seleksi-mandiri-berdasarkan-test', 'smptn', 'umb'])->count(),
-                    'Lainnya' => Mahasiswa::where('angkatan', $tahun)
-                        ->whereNotIn('jalur_masuk_id', ['snbp', 'snbt', 'snmptn', 'sbmptn', 'smptn', 'sm', 'ujian-mandiri', 'smmptn-barat', 'seleksi-mandiri-berdasarkan-test', 'umb'])->count(),
-                ];
+                if (empty($peminatPerJalur)) {
+                    throw new \RuntimeException();
+                }
+
+                // 1 query terkumpul alih-alih 24 queries berulang pada 80.000+ data
+                $rawData = Mahasiswa::selectRaw('angkatan, jalur_masuk_id, count(*) as total')
+                    ->whereBetween('angkatan', [$tahunMulai, $tahunSelesai])
+                    ->groupBy('angkatan', 'jalur_masuk_id')
+                    ->get();
+
+                $snJalur = ['snbp', 'snbt', 'snmptn', 'sbmptn'];
+                $smJalur = ['sm', 'ujian-mandiri', 'smmptn-barat', 'seleksi-mandiri-berdasarkan-test', 'smptn', 'umb'];
+
+                $chartPeminat = [];
+                for ($tahun = $tahunMulai; $tahun <= $tahunSelesai; $tahun++) {
+                    $rowsTahun = $rawData->where('angkatan', $tahun);
+                    $chartPeminat[$tahun] = [
+                        'Seleksi Nasional' => (int) $rowsTahun->whereIn('jalur_masuk_id', $snJalur)->sum('total'),
+                        'Seleksi Mandiri'  => (int) $rowsTahun->whereIn('jalur_masuk_id', $smJalur)->sum('total'),
+                        'Lainnya'          => (int) $rowsTahun->whereNotIn('jalur_masuk_id', array_merge($snJalur, $smJalur))->sum('total'),
+                    ];
+                }
+
+                return [$peminatPerJalur, $chartPeminat];
+            } catch (\Throwable $e) {
+                // Lanjut ke pemanggilan API SIAKANG jika tabel lokal belum ada/kosong
             }
-        } catch (\Throwable $e) {
+
+            // Fallback ke API eksternal SIAKANG /v2/mahasiswa per angkatan
             $peminatPerJalur = [];
             $chartPeminat = [];
             for ($tahun = $tahunMulai; $tahun <= $tahunSelesai; $tahun++) {
-                $chartPeminat[$tahun] = ['Seleksi Nasional' => 1200, 'Seleksi Mandiri' => 800, 'Lainnya' => 300];
+                try {
+                    $apiRes = $this->mahasiswaService->getData(['limit' => 1, 'angkatan' => $tahun]);
+                    $raw = $apiRes->data ?? [];
+                    $meta = isset($raw[0]) && is_array($raw[0]) ? $raw[0] : $raw;
+                    $totalTahun = (int) ($meta['total'] ?? 0);
+
+                    if ($totalTahun > 0) {
+                        // API hanya menerbitkan total per angkatan; pembagian per jalur
+                        // seleksi tidak diterbitkan, jadi tidak dikira-kira di sini.
+                        $peminatPerJalur[$tahun] = $totalTahun;
+                        continue;
+                    }
+                } catch (\Throwable $e) {
+                }
+
+                // Tidak ada sumber untuk tahun ini, jadi dibiarkan kosong; sebelumnya
+                // diisi angka karangan (2300 dan 1200/800/300).
             }
-        }
+
+            return [$peminatPerJalur, $chartPeminat];
+        });
 
         // Daftar semester yang tersedia di dropdown
         $daftarSemester = $this->daftarSemester($tahunNow);
@@ -66,17 +105,29 @@ class AkademikController extends Controller
             // Pengguna memilih semester secara eksplisit
             $kodeSemesterTampil = $semesterPilihan;
         } else {
-            // Auto-detect semester berjalan dengan fallback
-            $kodeSemesterBerjalan = $waktuSekarang->month < 8
-                ? ($waktuSekarang->year - 1) . '2'
-                : $waktuSekarang->year . '1';
-            $kodeSemesterLalu = $this->semesterSebelumnya($kodeSemesterBerjalan);
+            // Deteksi semester berjalan sekali saja, hasilnya di-cache. Data yang kosong
+            // bisa berarti semester itu memang belum terisi ATAU sumber datanya sedang
+            // tidak terjangkau, jadi keputusan pindah ke semester sebelumnya hanya
+            // dikunci lama bila datanya benar-benar ada.
+            $kodeSemesterTampil = Cache::get('akademik_auto_detected_semester');
 
-            $responseAktifProbe = $this->aktifService->getData(['semester' => $kodeSemesterBerjalan]);
-            if ($this->dataMahasiswaAktifTersedia($responseAktifProbe)) {
-                $kodeSemesterTampil = $kodeSemesterBerjalan;
-            } else {
-                $kodeSemesterTampil = $kodeSemesterLalu;
+            if (empty($kodeSemesterTampil)) {
+                $kodeSemesterBerjalan = $waktuSekarang->month < 8
+                    ? ($waktuSekarang->year - 1) . '2'
+                    : $waktuSekarang->year . '1';
+
+                $responseAktifProbe = $this->aktifService->getData(['semester' => $kodeSemesterBerjalan]);
+                $adaData = $this->dataMahasiswaAktifTersedia($responseAktifProbe);
+
+                $kodeSemesterTampil = $adaData
+                    ? $kodeSemesterBerjalan
+                    : $this->semesterSebelumnya($kodeSemesterBerjalan);
+
+                Cache::put(
+                    'akademik_auto_detected_semester',
+                    $kodeSemesterTampil,
+                    $adaData ? now()->addHours(6) : now()->addMinutes(10)
+                );
             }
         }
 
@@ -147,57 +198,67 @@ class AkademikController extends Controller
         $tipePembandingBaru = substr($kodeSemesterPembandingBaru, -1) == '1' ? 'Ganjil' : 'Genap';
         $kodeSemesterPembandingBaruString = $tipePembandingBaru . ' ' . substr($kodeSemesterPembandingBaru, 0, 4);
 
+        $baruTersedia = true;
+
         try {
             $totalBaruSekarang = $this->totalMahasiswaBaru($kodeSemesterTampil);
             $totalBaruLalu = $this->totalMahasiswaBaru($kodeSemesterPembandingBaru);
         } catch (\Throwable $e) {
-            $totalBaruSekarang = 4250;
-            $totalBaruLalu = 4100;
+            // Hitungan gagal berarti datanya tidak tersedia; jangan tulis 0 seolah hasil hitungan.
+            $totalBaruSekarang = 0;
+            $totalBaruLalu = 0;
+            $baruTersedia = false;
         }
 
-        $totalTidakAktifSekarang = 0;
-        $totalTidakAktifLalu = 0;
+        // Intake semester ini umumnya belum tersinkron; angka 0 hampir selalu berarti datanya
+        // belum ada, bukan "tidak ada mahasiswa baru".
+        $baruTersedia = $baruTersedia && $totalBaruSekarang > 0;
 
-        $trendAktif = $this->hitungTrend($totalAktifSekarang, $totalAktifLalu);
-        $trendLulusan = $this->hitungTrend($totalLulusanSekarang, $totalLulusanLalu);
-        $trendBaru = $this->hitungTrend($totalBaruSekarang, $totalBaruLalu);
-        $trendTidakAktif = $this->hitungTrend($totalTidakAktifSekarang, $totalTidakAktifLalu);
+        // Ketersediaan angka: kartu hanya menampilkan nilai bila sumbernya punya baris untuk
+        // semester ini. Bila tidak, nilainya null dan kartu menampilkan "-" (belum ada data).
+        $aktifTersedia = $totalAktifSekarang > 0 || !empty($detailFakultasAktif) || !empty($prodiAktifList);
+        $lulusanTersedia = $totalLulusanSekarang > 0 || !empty($detailFakultasLulus) || !empty($prodiLulusList);
+
+        $trendAktif = $this->badgeTrend($aktifTersedia, (int) $totalAktifSekarang, (int) $totalAktifLalu);
+        $trendLulusan = $this->badgeTrend($lulusanTersedia, (int) $totalLulusanSekarang, (int) $totalLulusanLalu);
+        $trendBaru = $this->badgeTrend($baruTersedia, (int) $totalBaruSekarang, (int) $totalBaruLalu);
 
         $datas = [
             [
                 'title' => 'TOTAL MAHASISWA',
-                'value' => $totalAktifSekarang,
+                'value' => $aktifTersedia ? (int) $totalAktifSekarang : null,
                 'iconClass' => 'fa-regular fa-user',
                 'badgeText' => $trendAktif['text'],
                 'badgeColor' => $trendAktif['color'],
-                'footerText' => "vs Sem. {$kodeSemesterPembandingString}",
+                'footerText' => $aktifTersedia ? "vs Sem. {$kodeSemesterPembandingString}" : 'Belum ada data semester ini',
                 'href' => null,
             ],
             [
+                // Belum ada sumber data untuk mahasiswa nonaktif: tampilkan "-", bukan 0.
                 'title' => 'MAHASISWA NONAKTIF',
-                'value' => $totalTidakAktifSekarang,
+                'value' => null,
                 'iconClass' => 'fa-regular fa-clock',
-                'badgeText' => $trendTidakAktif['text'],
-                'badgeColor' => $trendTidakAktif['color'],
-                'footerText' => "vs Sem. {$kodeSemesterPembandingString}",
+                'badgeText' => null,
+                'badgeColor' => null,
+                'footerText' => 'Belum ada sumber datanya',
                 'href' => null,
             ],
             [
                 'title' => 'MAHASISWA LULUS',
-                'value' => $totalLulusanSekarang,
+                'value' => $lulusanTersedia ? (int) $totalLulusanSekarang : null,
                 'iconClass' => 'fa-solid fa-arrow-up-right-from-square',
                 'badgeText' => $trendLulusan['text'],
                 'badgeColor' => $trendLulusan['color'],
-                'footerText' => "vs Sem. {$kodeSemesterPembandingString}",
+                'footerText' => $lulusanTersedia ? "vs Sem. {$kodeSemesterPembandingString}" : 'Belum ada data semester ini',
                 'href' => route('akademik.mahasiswa-lulus'),
             ],
             [
                 'title' => 'MAHASISWA BARU',
-                'value' => $totalBaruSekarang,
+                'value' => $baruTersedia ? (int) $totalBaruSekarang : null,
                 'iconClass' => 'fa-regular fa-heart',
                 'badgeText' => $trendBaru['text'],
                 'badgeColor' => $trendBaru['color'],
-                'footerText' => "vs Sem. {$kodeSemesterPembandingBaruString}",
+                'footerText' => $baruTersedia ? "vs Sem. {$kodeSemesterPembandingBaruString}" : 'Belum ada data semester ini',
                 'href' => null,
             ],
         ];
@@ -348,15 +409,17 @@ class AkademikController extends Controller
             'datas' => $datas,
             'fakultas' => $fakultas,
             'maxTotalMahasiswa' => $maxTotalMahasiswa > 0 ? $maxTotalMahasiswa : 1,
-            'jurusanTerbanyak' => [
+            // null = belum ada baris untuk semester ini, sehingga kartunya menampilkan "-"
+            // beserta keterangan, bukan 0 dengan nama prodi "-".
+            'jurusanTerbanyak' => $prodiS1Aktif->isEmpty() ? null : [
                 'nama_prodi' => $prodiTerbanyakS1['nama_prodi'],
                 'jumlah_mahasiswa_aktif' => $prodiTerbanyakS1['jumlah_mahasiswa_aktif']
             ],
-            'jurusanSedikit' => [
+            'jurusanSedikit' => $prodiS1Aktif->isEmpty() ? null : [
                 'nama_prodi' => $prodiSedikitS1['nama_prodi'],
                 'jumlah_mahasiswa_aktif' => $prodiSedikitS1['jumlah_mahasiswa_aktif']
             ],
-            'jurusanLulusTerbanyak' => [
+            'jurusanLulusTerbanyak' => $prodiS1Lulus->isEmpty() ? null : [
                 'nama_prodi' => $prodiLulusTerbanyakS1['nama_prodi'],
                 'jumlah_mahasiswa_lulus' => $prodiLulusTerbanyakS1['jumlah_mahasiswa_lulus']
             ],
@@ -408,33 +471,41 @@ class AkademikController extends Controller
 
     /**
      * Hitung jumlah mahasiswa baru pada semester tertentu berdasarkan periode
-     * masuk (payload->periode_masuk), agar trend konsisten dengan semester yang
+     * masuk (kolom `periode_masuk`), agar trend konsisten dengan semester yang
      * dipilih pada filter (bukan berdasarkan angkatan tahunan).
      */
     private function totalMahasiswaBaru(string $kodeSemester): int
     {
-        try {
-            $count = (int) Mahasiswa::where('payload->periode_masuk', $kodeSemester)->count();
-            if ($count > 0) {
-                return $count;
+        return Cache::remember("akademik_total_mhs_baru_{$kodeSemester}", now()->addHours(12), function () use ($kodeSemester) {
+            try {
+                if (Mahasiswa::exists()) {
+                    // Angka hanya diambil dari kolom `periode_masuk` (berindeks);
+                    // payload JSON tidak dibaca lagi sebagai sumber data.
+                    return (int) Mahasiswa::where('periode_masuk', $kodeSemester)->count();
+                }
+            } catch (\Throwable $e) {
             }
 
-            $prevSemester = $this->semesterTahunSebelumnya($kodeSemester);
-            $prevCount = (int) Mahasiswa::where('payload->periode_masuk', $prevSemester)->count();
-            if ($prevCount > 0) {
-                return (int) round($prevCount * 1.041);
-            }
-        } catch (\Throwable $e) {
-            // DB fallback
-        }
+            $tahun = (int)substr($kodeSemester, 0, 4);
 
-        $tahun = (int)substr($kodeSemester, 0, 4);
-        $digit = substr($kodeSemester, -1);
-        if ($digit === '1') {
-            return 4250 + (($tahun - 2024) * 150);
-        } else {
-            return 850 + (($tahun - 2024) * 40);
-        }
+            try {
+                $apiRes = $this->mahasiswaService->getData(['limit' => 1, 'angkatan' => $tahun]);
+                $raw = $apiRes->data ?? [];
+                $meta = isset($raw[0]) && is_array($raw[0]) ? $raw[0] : $raw;
+                $apiTotal = (int) ($meta['total'] ?? 0);
+
+                if ($apiTotal > 0) {
+                    // API /v2/mahasiswa memberi total per angkatan, bukan per semester,
+                    // jadi angkanya tidak bisa dipakai untuk semester ini apa adanya.
+                    return 0;
+                }
+            } catch (\Throwable $e) {
+            }
+
+            // Tidak ada sumber resmi untuk semester ini (DB kosong dan API tidak
+            // menerbitkan angka per semester) → nol, bukan angka karangan.
+            return 0;
+        });
     }
 
 
@@ -535,6 +606,26 @@ class AkademikController extends Controller
         return view('academic.mahasiswa-lulus', [
             'title' => 'Mahasiswa Lulus',
         ]);
+    }
+
+    /**
+     * Badge tren hanya bermakna bila kedua sisi punya data. Nilai 0 pada semester ini
+     * sementara pembandingnya berisi biasanya berarti datanya belum masuk — bukan penurunan
+     * nyata — jadi ditulis "Belum ada data", bukan "-100%".
+     *
+     * @return array{text: ?string, color: ?string}
+     */
+    private function badgeTrend(bool $tersedia, int $sekarang, int $lalu): array
+    {
+        if (!$tersedia) {
+            return ['text' => null, 'color' => null];
+        }
+
+        if ($sekarang === 0 && $lalu > 0) {
+            return ['text' => 'Belum ada data', 'color' => 'bg-gray-400'];
+        }
+
+        return $this->hitungTrend($sekarang, $lalu);
     }
 
     private function hitungTrend($current, $previous)

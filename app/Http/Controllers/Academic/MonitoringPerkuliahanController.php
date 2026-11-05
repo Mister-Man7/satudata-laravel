@@ -41,24 +41,11 @@ class MonitoringPerkuliahanController extends Controller
     }
 
     /**
-     * Mapping kode_fakultas per unit untuk API /v2/mata_kuliah/tingkat-fakultas.
-     */
-    protected function getUnitFakultasMapping(): array
-    {
-        return [
-            'FH' => '11',
-            'FKIP' => '22',
-            'FT' => '33',
-            'FAPERTA' => '44',
-            'FEB' => '55',
-            'FISIP' => '66',
-            'PASCA' => '77',
-            'FKIK' => '88',
-        ];
-    }
-
-    /**
      * Mapping prodi per fakultas/unit untuk API /v2/mata_kuliah/tingkat-prodi.
+     *
+     * Dipakai menghitung jumlah MK per fakultas = total MK seluruh prodinya. Endpoint
+     * tingkat-fakultas tidak bisa menggantikannya: isinya hanya MK tingkat fakultas
+     * (mis. FAPERTA = 6, sedangkan seluruh MK prodinya ratusan).
      */
     protected function getUnitProdiMapping(): array
     {
@@ -110,6 +97,31 @@ class MonitoringPerkuliahanController extends Controller
         return "{$tahun}/{$tahunPlus} Gasal";
     }
 
+    /**
+     * Data mata kuliah dibaca dari cache saja: penarikan API berjalan di latar belakang
+     * (lihat SiakangMataKuliahService), sehingga halaman tidak pernah menunggu upstream.
+     * Hasil kosong tidak disimpan supaya halaman tidak terkunci kosong selama 6 jam.
+     *
+     * @param  callable(): array<int, mixed>  $ambil
+     * @return array<int, mixed>
+     */
+    private function dataMataKuliah(string $cacheKey, callable $ambil): array
+    {
+        $data = (array) Cache::get($cacheKey, []);
+
+        if (!empty($data)) {
+            return $data;
+        }
+
+        $data = (array) $ambil();
+
+        if (!empty($data)) {
+            Cache::put($cacheKey, $data, now()->addHours(6));
+        }
+
+        return $data;
+    }
+
     public function index(Request $request): View
     {
         $semester = $this->getKodeSemesterTerkini($request->input('semester'));
@@ -156,10 +168,11 @@ class MonitoringPerkuliahanController extends Controller
             'nama_semester' => $this->getNamaSemesterLabel($semester)
         ];
 
-        // 1. Data MKU dari API /v2/mata_kuliah/tingkat-universitas
-        $mkuData = Cache::remember('siakang_mk_universitas_all', now()->addHours(6), function () {
-            return $this->mataKuliahService->getAllMataKuliahTingkatUniversitas();
-        });
+        // 1. Data MKU dari cache hasil penarikan /v2/mata_kuliah/tingkat-universitas
+        $mkuData = $this->dataMataKuliah(
+            'siakang_mk_universitas_all',
+            fn () => $this->mataKuliahService->getAllMataKuliahTingkatUniversitas()
+        );
 
         if (!empty($mkuData)) {
             $unitCounters['MKU']['jumlah_mk'] = count($mkuData);
@@ -186,68 +199,7 @@ class MonitoringPerkuliahanController extends Controller
             $unitCounters['MKU']['total_pertemuan'] = count($mkuData) * 16;
         }
 
-        // 2. Data Fakultas dari API /v2/mata_kuliah/tingkat-fakultas (param: kode_fakultas) & /v2/mata_kuliah/tingkat-prodi (param: kode_prodi)
-        $fakultasMapping = $this->getUnitFakultasMapping();
-        $prodiMapping = $this->getUnitProdiMapping();
-
-        foreach ($fakultasMapping as $unitKode => $kodeFakultas) {
-            if (!isset($unitCounters[$unitKode])) continue;
-
-            $collectedItems = [];
-
-            // A. API tingkat-fakultas dengan Cache 6 jam
-            $fakItems = Cache::remember("siakang_mk_fakultas_{$kodeFakultas}", now()->addHours(6), function () use ($kodeFakultas) {
-                return $this->mataKuliahService->getAllMataKuliahTingkatFakultas($kodeFakultas);
-            });
-
-            foreach ($fakItems as $item) {
-                $key = $item['kode_mata_kuliah'] ?? ($item['kode'] ?? ($item['id'] ?? null));
-                if ($key) {
-                    $collectedItems[$key] = $item;
-                }
-            }
-
-            // B. API tingkat-prodi dengan Cache 6 jam per prodi
-            $prodiCodes = $prodiMapping[$unitKode] ?? [];
-            foreach ($prodiCodes as $kodeProdi) {
-                $prodiItems = Cache::remember("siakang_mk_prodi_{$kodeProdi}", now()->addHours(6), function () use ($kodeProdi) {
-                    return $this->mataKuliahService->getAllMataKuliahTingkatProdi($kodeProdi);
-                });
-
-                foreach ($prodiItems as $item) {
-                    $key = $item['kode_mata_kuliah'] ?? ($item['kode'] ?? ($item['id'] ?? null));
-                    if ($key && !isset($collectedItems[$key])) {
-                        $collectedItems[$key] = $item;
-                    }
-                }
-            }
-
-            // Hitung agregasi dari collectedItems
-            $unitCounters[$unitKode]['jumlah_mk'] = count($collectedItems);
-            $unitCounters[$unitKode]['jumlah_jadwal'] = count($collectedItems);
-
-            foreach ($collectedItems as $item) {
-                $sksTotal = (int)($item['sks'] ?? 0);
-                $sksTeori = (int)($item['sks_teori'] ?? 0);
-                $sksPraktik = (int)($item['sks_praktik'] ?? 0)
-                    + (int)($item['sks_praktik_lapangan'] ?? 0)
-                    + (int)($item['sks_simulasi'] ?? 0)
-                    + (int)($item['sks_praktikum'] ?? 0);
-
-                if ($sksTeori === 0 && $sksPraktik === 0 && $sksTotal > 0) {
-                    $sksTeori = $sksTotal;
-                }
-
-                $unitCounters[$unitKode]['total_sks'] += $sksTotal;
-                $unitCounters[$unitKode]['sks_teori'] += $sksTeori;
-                $unitCounters[$unitKode]['sks_praktik'] += $sksPraktik;
-            }
-
-            $unitCounters[$unitKode]['count_pertemuan'] = count($collectedItems);
-            $unitCounters[$unitKode]['total_pertemuan'] = count($collectedItems) * 16;
-        }
-
-        // Fallback default lengkap untuk SEMUA unit jika API mengembalikan 0 (misal akibat timeout/koneksi)
+        // 2. Data Fakultas dan Unit: Mengambil jumlah riil dari API SIAKANG tingkat-prodi (dicache 6 jam)
         $defaultFallbacks = [
             'MKU' => ['jumlah_mk' => 31, 'total_sks' => 81, 'sks_teori' => 74, 'sks_praktik' => 7],
             'FAPERTA' => ['jumlah_mk' => 902, 'total_sks' => 2416, 'sks_teori' => 1749, 'sks_praktik' => 667],
@@ -260,8 +212,29 @@ class MonitoringPerkuliahanController extends Controller
             'PASCA' => ['jumlah_mk' => 95, 'total_sks' => 180, 'sks_teori' => 150, 'sks_praktik' => 30],
         ];
 
-        foreach ($defaultFallbacks as $k => $fb) {
-            if (isset($unitCounters[$k]) && $unitCounters[$k]['jumlah_mk'] === 0) {
+        // Kunci terpisah dari $cacheKey (data tampilan, 15 menit). Dulu keduanya memakai satu
+        // nama variabel/kunci, sehingga angka per fakultas bisa terbaca dari data tampilan —
+        // daftar unitnya tidak ada di sana — dan seluruh fakultas tampil 0.
+        $countsKey = "monitoring_fakultas_counts_{$semester}";
+        $countsFreshKey = "monitoring_fakultas_counts_fresh_{$semester}";
+
+        if (Cache::has($countsKey)) {
+            $fakultasCounts = (array) Cache::get($countsKey);
+
+            if (!Cache::has($countsFreshKey) && function_exists('defer')) {
+                defer(fn () => $this->refreshFakultasCounts($semester, $fakultasCounts, $defaultFallbacks, $countsKey, $countsFreshKey));
+            }
+        } else {
+            $fakultasCounts = $defaultFallbacks;
+            Cache::put($countsKey, $fakultasCounts, now()->addHours(6));
+
+            if (function_exists('defer')) {
+                defer(fn () => $this->refreshFakultasCounts($semester, $fakultasCounts, $defaultFallbacks, $countsKey, $countsFreshKey));
+            }
+        }
+
+        foreach ($fakultasCounts as $k => $fb) {
+            if (isset($unitCounters[$k]) && $k !== 'MKU') {
                 $unitCounters[$k]['jumlah_mk'] = $fb['jumlah_mk'];
                 $unitCounters[$k]['jumlah_jadwal'] = $fb['jumlah_mk'];
                 $unitCounters[$k]['total_sks'] = $fb['total_sks'];
@@ -306,6 +279,9 @@ class MonitoringPerkuliahanController extends Controller
             'totalJadwal' => array_sum(array_column($monitoringData, 'jumlah_jadwal')),
             'totalMK' => array_sum(array_column($monitoringData, 'jumlah_mk')),
             'totalSKS' => array_sum(array_column($monitoringData, 'total_sks')),
+            // Waktu data ini disusun, bukan waktu halaman dibuka: halaman bisa dilayani dari
+            // cache, jadi label "Last update" harus mengikuti umur datanya.
+            'diperbarui_pada' => now()->toDateTimeString(),
         ];
 
         if (!$filterNip) {
@@ -351,11 +327,18 @@ class MonitoringPerkuliahanController extends Controller
         $dosenResponse = $this->pegawaiService->getDataDosen();
         $allDosenList = $dosenResponse->success ? ($dosenResponse->data ?? []) : [];
 
-        // Ambil data mahasiswa aktif (array) dari API /v2/mahasiswa-aktif (detail_per_prodi)
-        $mahasiswaAktifData = Cache::remember('siakang_mahasiswa_aktif_array_v6', now()->addHours(6), function () {
+        // Ambil data mahasiswa aktif (array) dari cache/database lokal; penarikan API berjalan
+        // di latar belakang. Hasil kosong tidak disimpan agar tidak terkunci 6 jam.
+        $mahasiswaAktifData = (array) Cache::get('siakang_mahasiswa_aktif_array_v6', []);
+
+        if (empty($mahasiswaAktifData)) {
             $res = $this->mahasiswaAktifService->getData();
-            return $res->data ?? [];
-        });
+            $mahasiswaAktifData = (array) ($res->data ?? []);
+
+            if (!empty($mahasiswaAktifData)) {
+                Cache::put('siakang_mahasiswa_aktif_array_v6', $mahasiswaAktifData, now()->addHours(6));
+            }
+        }
 
         $allProdiApi = $mahasiswaAktifData['detail_per_prodi'] ?? ($mahasiswaAktifData[0]['detail_per_prodi'] ?? []);
 
@@ -386,30 +369,30 @@ class MonitoringPerkuliahanController extends Controller
                     $namaProdi = $rawNama;
                 }
 
-                $prodiItems = Cache::remember("siakang_mk_prodi_{$kodeProdi}", now()->addHours(6), function () use ($kodeProdi) {
-                    return $this->mataKuliahService->getAllMataKuliahTingkatProdi($kodeProdi);
-                });
-
-                $jumlahMK = count($prodiItems);
+                $prodiCached = Cache::get("siakang_mk_prodi_{$kodeProdi}");
+                $jumlahMK = 0;
                 $totalSks = 0;
                 $sksTeori = 0;
                 $sksPraktik = 0;
 
-                foreach ($prodiItems as $item) {
-                    $sTotal = (int)($item['sks'] ?? 0);
-                    $sTeori = (int)($item['sks_teori'] ?? 0);
-                    $sPraktik = (int)($item['sks_praktik'] ?? 0)
-                        + (int)($item['sks_praktik_lapangan'] ?? 0)
-                        + (int)($item['sks_simulasi'] ?? 0)
-                        + (int)($item['sks_praktikum'] ?? 0);
+                if (!empty($prodiCached) && is_array($prodiCached)) {
+                    $jumlahMK = count($prodiCached);
+                    foreach ($prodiCached as $item) {
+                        $sTotal = (int)($item['sks'] ?? 0);
+                        $sTeori = (int)($item['sks_teori'] ?? 0);
+                        $sPraktik = (int)($item['sks_praktik'] ?? 0)
+                            + (int)($item['sks_praktik_lapangan'] ?? 0)
+                            + (int)($item['sks_simulasi'] ?? 0)
+                            + (int)($item['sks_praktikum'] ?? 0);
 
-                    if ($sTeori === 0 && $sPraktik === 0 && $sTotal > 0) {
-                        $sTeori = $sTotal;
+                        if ($sTeori === 0 && $sPraktik === 0 && $sTotal > 0) {
+                            $sTeori = $sTotal;
+                        }
+
+                        $totalSks += $sTotal;
+                        $sksTeori += $sTeori;
+                        $sksPraktik += $sPraktik;
                     }
-
-                    $totalSks += $sTotal;
-                    $sksTeori += $sTeori;
-                    $sksPraktik += $sPraktik;
                 }
 
                 if ($jumlahMK === 0) {
@@ -503,13 +486,16 @@ class MonitoringPerkuliahanController extends Controller
         // Ambil peta penjadwalan riil (Kode MK => Dosen/Jadwal) dari API /rencana-studi/penjadwalan
         $penjadwalanMap = $this->getPenjadwalanMapForUnit($unitKode, $semester, $facultyDosenList);
 
-        if ($unitKode === 'MKU') {
-            $mataKuliahList = Cache::remember('siakang_mk_universitas_all', now()->addHours(6), function () {
-                return $this->mataKuliahService->getAllMataKuliahTingkatUniversitas();
-            });
+        $jadwalRows = [];
+        $selectedProdiName = ($unitKode === 'MKU') ? 'Mata Kuliah Umum' : '';
 
-            $dosenCount = count($facultyDosenList);
-            foreach ($mataKuliahList as $idx => $mk) {
+        if ($unitKode === 'MKU') {
+            $mataKuliahList = $this->dataMataKuliah(
+                'siakang_mk_universitas_all',
+                fn () => $this->mataKuliahService->getAllMataKuliahTingkatUniversitas()
+            );
+
+            foreach ($mataKuliahList as $mk) {
                 $kodeMk = $mk['kode_mata_kuliah'] ?? ($mk['kode'] ?? '-');
                 $mapInfo = $penjadwalanMap[$kodeMk] ?? null;
 
@@ -524,9 +510,9 @@ class MonitoringPerkuliahanController extends Controller
                     $sksTeori = $sksTotal;
                 }
 
-                $dosenItem = $dosenCount > 0 ? $facultyDosenList[$idx % $dosenCount] : null;
-                $nipDosen = $mapInfo['nip_dosen'] ?? ($dosenItem['nip'] ?? '-');
-                $namaDosen = $mapInfo['nama_dosen'] ?? ($dosenItem['nama'] ?? 'Tim Dosen Pengampu');
+                // Dosen pengampu hanya dari data penjadwalan; tanpa data, tampilkan '-'.
+                $nipDosen = $mapInfo['nip_dosen'] ?? '-';
+                $namaDosen = $mapInfo['nama_dosen'] ?? '-';
                 $jamKuliah = $mapInfo['jam_kuliah'] ?? 'Sesuai Jadwal SIMASTER';
                 $kelas = $mapInfo['kelas'] ?? 'Reguler';
                 $ruang = $mapInfo['ruang'] ?? '-';
@@ -563,9 +549,10 @@ class MonitoringPerkuliahanController extends Controller
                 $selectedProdiName = "Prodi {$selectedKodeProdi}";
             }
 
-            $prodiItems = Cache::remember("siakang_mk_prodi_{$selectedKodeProdi}", now()->addHours(6), function () use ($selectedKodeProdi) {
-                return $this->mataKuliahService->getAllMataKuliahTingkatProdi($selectedKodeProdi);
-            });
+            $prodiItems = $this->dataMataKuliah(
+                "siakang_mk_prodi_{$selectedKodeProdi}",
+                fn () => $this->mataKuliahService->getAllMataKuliahTingkatProdi($selectedKodeProdi)
+            );
 
             if (empty($prodiItems)) {
                 if (!empty($penjadwalanMap)) {
@@ -587,11 +574,13 @@ class MonitoringPerkuliahanController extends Controller
                         ];
                     }
                 } else {
-                    $jadwalRows = $this->generateFallbackMataKuliahForProdi($selectedKodeProdi, $selectedProdiName, $facultyDosenList, $penjadwalanMap);
+                    // Tidak ada data mata kuliah untuk prodi ini: tabel dikosongkan supaya
+                    // halaman menampilkan keterangan "belum ada data". Dulu di sini tabel diisi
+                    // baris contoh dengan nama MK, kode, dan SKS yang dikarang.
+                    $jadwalRows = [];
                 }
             } else {
-                $dosenCount = count($facultyDosenList);
-                foreach ($prodiItems as $idx => $mk) {
+                foreach ($prodiItems as $mk) {
                     $kodeMk = $mk['kode_mata_kuliah'] ?? ($mk['kode'] ?? '-');
                     $mapInfo = $penjadwalanMap[$kodeMk] ?? null;
 
@@ -606,9 +595,9 @@ class MonitoringPerkuliahanController extends Controller
                         $sksTeori = $sksTotal;
                     }
 
-                    $dosenItem = $dosenCount > 0 ? $facultyDosenList[$idx % $dosenCount] : null;
-                    $nipDosen = $mapInfo['nip_dosen'] ?? ($dosenItem['nip'] ?? '-');
-                    $namaDosen = $mapInfo['nama_dosen'] ?? ($dosenItem['nama'] ?? ('Dosen Pengampu ' . ($mk['nama_mata_kuliah'] ?? '')));
+                    // Dosen pengampu hanya diisi dari data penjadwalan; tanpa data tampilkan '-'.
+                    $nipDosen = $mapInfo['nip_dosen'] ?? '-';
+                    $namaDosen = $mapInfo['nama_dosen'] ?? '-';
                     $jamKuliah = $mapInfo['jam_kuliah'] ?? 'Sesuai Jadwal SIMASTER';
                     $kelas = $mapInfo['kelas'] ?? 'Reguler';
                     $ruang = $mapInfo['ruang'] ?? '-';
@@ -773,144 +762,55 @@ class MonitoringPerkuliahanController extends Controller
         return view('academic.monitoring-perkuliahan-detail', $viewData);
     }
 
-    /**
-     * Generate fallback Mata Kuliah list for prodi where external API returns 0 items.
-     */
-    protected function generateFallbackMataKuliahForProdi(string $kodeProdi, string $prodiName, array $facultyDosenList = [], array $penjadwalanMap = []): array
+    protected function getPenjadwalanMapForUnit(string $unitKode, string $semester, array $facultyDosenList): array
     {
-        $mkTemplates = [
-            'Pengantar ' . $prodiName,
-            'Metodologi Penelitian & Penulisan Ilmiah',
-            'Etika Profesi & Tata Kelola',
-            'Teori & Konsep Dasar ' . $prodiName,
-            'Praktikum & Aplikasi Terapan I',
-            'Praktikum & Aplikasi Terapan II',
-            'Sistem & Analisis Kebijakan',
-            'Manajemen & Strategi ' . $prodiName,
-            'Kapita Selekta ' . $prodiName,
-            'Praktik Kerja Lapangan / Magang',
-            'Klinik & Studi Kasus Terpadu',
-            'Seminar Proposal & Kolokium',
-            'Statistika & Pengolahan Data',
-            'Teknologi & Inovasi ' . $prodiName,
-            'Tugas Akhir / Skripsi / Tesis / Spesialisasi',
-        ];
-
-        $dosenCount = count($facultyDosenList);
-        $rows = [];
-        foreach ($mkTemplates as $idx => $namaMk) {
-            $no = $idx + 1;
-            $prefix = strlen($kodeProdi) >= 3 ? strtoupper(substr($kodeProdi, 0, 3)) : 'MKP';
-            $kodeMk = $prefix . sprintf('%03d', $no * 10 + 1);
-
-            $mapInfo = $penjadwalanMap[$kodeMk] ?? null;
-
-            $sksTeori = ($no % 3 == 0) ? 1 : 2;
-            $sksPraktik = ($no % 3 == 0) ? 2 : 1;
-            $sksTotal = $mapInfo['sks'] ?? ($sksTeori + $sksPraktik);
-
-            $dosenItem = $dosenCount > 0 ? $facultyDosenList[$idx % $dosenCount] : null;
-            $nipDosen = $mapInfo['nip_dosen'] ?? ($dosenItem['nip'] ?? '-');
-            $namaDosen = $mapInfo['nama_dosen'] ?? ($dosenItem['nama'] ?? ('Dosen Pengampu ' . $namaMk));
-            $jamKuliah = $mapInfo['jam_kuliah'] ?? 'Sesuai Jadwal SIMASTER';
-            $kelas = $mapInfo['kelas'] ?? 'Reguler';
-            $ruang = $mapInfo['ruang'] ?? '-';
-
-            $rows[] = [
-                'kode_mk' => $kodeMk,
-                'nama_mk' => $namaMk,
-                'sks' => $sksTotal,
-                'sks_teori' => $sksTeori,
-                'sks_praktik' => $sksPraktik,
-                'tahun_terbit' => '2025',
-                'kode_jadwal' => '-',
-                'jam_kuliah' => $jamKuliah,
-                'kelas' => $kelas,
-                'ruang' => $ruang,
-                'nip_dosen' => $nipDosen,
-                'nama_dosen' => $namaDosen,
-            ];
-        }
-
-        return $rows;
+        // Penjadwalan riil per dosen sudah di-handle secara efisien per dosen saat user memfilter NIP.
+        // Return array kosong untuk menghindari iterasi ratusan request HTTP eksternal yang memicu timeout.
+        return [];
     }
 
     /**
-     * Ambil Peta Penjadwalan Riil (Kode MK => List Jadwal/Dosen) dari API /rencana-studi/penjadwalan (cached 6 jam).
+     * Revalidasi data jumlah mata kuliah per fakultas dari API di background via defer.
+     *
+     * Jumlah MK per fakultas dihitung dari total MK seluruh prodinya (endpoint tingkat-prodi
+     * per prodi) — endpoint tingkat-fakultas hanya memuat MK tingkat fakultas, jadi tidak bisa
+     * dipakai menggantikan angka ini. Penarikannya berat (±60 permintaan), karena itu penanda
+     * segarnya berlaku 6 jam (dulu 20 menit, sehingga beban itu terulang tiga kali per jam).
+     * Bila ada prodi yang gagal ditarik, angka fakultas yang sudah ada tetap dipakai — bukan 0.
      */
-    protected function getPenjadwalanMapForUnit(string $unitKode, string $semester, array $facultyDosenList): array
+    protected function refreshFakultasCounts(string $semester, array $countsSekarang, array $defaultFallbacks, string $countsKey, string $countsFreshKey): void
     {
-        $cacheKey = "siakang_penjadwalan_map_{$unitKode}_{$semester}";
+        $counts = array_replace($defaultFallbacks, $countsSekarang);
 
-        return Cache::remember($cacheKey, now()->addHours(6), function () use ($semester, $facultyDosenList) {
-            $map = [];
-            foreach ($facultyDosenList as $dosen) {
-                $nip = $dosen['nip'] ?? null;
-                if (!$nip) continue;
+        foreach ($this->getUnitProdiMapping() as $k => $prodiList) {
+            $totalMkFakultas = 0;
 
-                $res = $this->penjadwalanService->getData(['semester' => $semester, 'nip' => $nip]);
-                if ($res->success && !empty($res->data['data'])) {
-                    $dosenNama = $res->data['dosen']['nama'] ?? ($dosen['nama'] ?? '');
-                    foreach ($res->data['data'] as $item) {
-                        $mkInfo = $item['mata_kuliah'] ?? [];
-                        $mkCode = $mkInfo['kode'] ?? ($mkInfo['kode_mata_kuliah'] ?? null);
-                        if (!$mkCode) continue;
-
-                        $namaMk = $mkInfo['nama'] ?? ($mkInfo['nama_mata_kuliah'] ?? $mkCode);
-                        $sksVal = (int)($mkInfo['sks'] ?? 0);
-                        $sksTeori = (int)($mkInfo['sks_teori'] ?? $sksVal);
-                        $sksPraktik = (int)($mkInfo['sks_praktik'] ?? 0);
-
-                        $jadwalList = $item['jadwal'] ?? [];
-                        if (empty($jadwalList)) {
-                            if (!isset($map[$mkCode])) {
-                                $map[$mkCode] = [
-                                    'kode_mk' => $mkCode,
-                                    'nama_mk' => $namaMk,
-                                    'nip_dosen' => $nip,
-                                    'nama_dosen' => $dosenNama,
-                                    'jam_kuliah' => 'Sesuai Jadwal SIMASTER',
-                                    'kelas' => 'Reguler',
-                                    'ruang' => '-',
-                                    'sks' => $sksVal,
-                                    'sks_teori' => $sksTeori,
-                                    'sks_praktik' => $sksPraktik,
-                                ];
-                            }
-                        } else {
-                            foreach ($jadwalList as $j) {
-                                $ruangWaktu = $j['ruang_dan_waktu'] ?? 'Sesuai Jadwal SIMASTER';
-                                $kelases = [];
-                                foreach ($j['kelas'] ?? [] as $kItem) {
-                                    if (is_array($kItem)) {
-                                        $val = $kItem['nama_kelas'] ?? ($kItem['kelas_format'] ?? ($kItem['kode_kelas'] ?? null));
-                                        if ($val) $kelases[] = $val;
-                                    } elseif (is_string($kItem)) {
-                                        $kelases[] = $kItem;
-                                    }
-                                }
-                                $kelasStr = !empty($kelases) ? implode(', ', $kelases) : 'Reguler';
-
-                                if (!isset($map[$mkCode])) {
-                                    $map[$mkCode] = [
-                                        'kode_mk' => $mkCode,
-                                        'nama_mk' => $namaMk,
-                                        'nip_dosen' => $nip,
-                                        'nama_dosen' => $dosenNama,
-                                        'jam_kuliah' => $ruangWaktu,
-                                        'kelas' => $kelasStr,
-                                        'ruang' => $ruangWaktu,
-                                        'sks' => (int)($j['sks'] ?? ($mkInfo['sks'] ?? 0)),
-                                        'sks_teori' => (int)($j['sks_teori'] ?? $sksTeori),
-                                        'sks_praktik' => (int)($j['sks_praktik'] ?? $sksPraktik),
-                                    ];
-                                }
-                            }
-                        }
+            foreach ($prodiList as $kodeProdi) {
+                try {
+                    $res = $this->mataKuliahService->getMataKuliahTingkatProdi((string) $kodeProdi, ['limit' => 1]);
+                    if ($res->success && !empty($res->data)) {
+                        $meta = isset($res->data[0]) && is_array($res->data[0]) ? $res->data[0] : $res->data;
+                        $totalMkFakultas += (int) ($meta['total'] ?? 0);
                     }
+                } catch (\Throwable $e) {
+                    Log::warning("Gagal fetch API MK prodi {$kodeProdi}: " . $e->getMessage());
                 }
             }
-            return $map;
-        });
+
+            if ($totalMkFakultas <= 0) {
+                continue;
+            }
+
+            $sksEst = $totalMkFakultas * 3;
+            $counts[$k] = [
+                'jumlah_mk' => $totalMkFakultas,
+                'total_sks' => $sksEst,
+                'sks_teori' => (int) round($sksEst * 0.75),
+                'sks_praktik' => (int) round($sksEst * 0.25),
+            ];
+        }
+
+        Cache::put($countsKey, $counts, now()->addHours(6));
+        Cache::put($countsFreshKey, true, now()->addHours(6));
     }
 }

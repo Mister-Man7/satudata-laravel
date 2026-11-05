@@ -5,7 +5,7 @@ namespace App\Services\Integrations;
 use App\Services\DTO\ApiResponse;
 use Illuminate\Support\Facades\Cache;
 
-class SiakangLulusanService extends AbstractApiClient
+class SiakangLulusanService extends SiakangApiClient
 {
     protected function serviceName(): string
     {
@@ -16,62 +16,134 @@ class SiakangLulusanService extends AbstractApiClient
     {
         return [
             'base_url' => config('services.siakang.base_url'),
-            'auth_type' => 'token',
+            'auth_type' => 'bearer_login',
             'token' => config('services.siakang.token'),
-            'connect_timeout' => 5,
-            'timeout' => 15,
+            'cf_clearance' => config('services.siakang.cf_clearance'),
+            'connect_timeout' => 3,
+            'timeout' => 8,
         ];
     }
 
     /**
-     * Ambil data ringkasan mahasiswa lulus (cached).
+     * Ambil data ringkasan mahasiswa lulus.
+     *
+     * SWR dual-key: data (TTL 6 jam) + freshness flag (TTL 20 menit).
+     * DB lokal dipakai saat cache miss; API selalu di-refresh di background.
      */
     public function getData(array $params = []): ApiResponse
     {
-        $cacheKey = 'siakang.lulusan.' . md5(json_encode($params));
+        $cacheKey     = 'siakang.lulusan.' . md5(json_encode($params));
+        $staleFlagKey = $cacheKey . '.fresh';
 
+        // Cache hit — return data, refresh jika stale
         if (Cache::has($cacheKey)) {
-            return new ApiResponse(
-                success: true,
-                status: 200,
-                message: 'Data dari cache',
-                data: Cache::get($cacheKey),
-            );
+            $data = Cache::get($cacheKey);
+
+            // Fresh flag expired — picu refresh background
+            if (!Cache::has($staleFlagKey)) {
+                $this->deferApiRefresh($cacheKey, $staleFlagKey, $params);
+            }
+
+            return new ApiResponse(success: true, status: 200, message: 'Data mahasiswa lulus', data: $data);
         }
 
-        $response = $this->get('/v2/mahasiswa-lulus', $params);
+        // Cache miss — ambil DB lokal, defer refresh API
+        $dbData = $this->hasilFallbackLulusanData($params);
+        if (!empty($dbData['detail_per_prodi']) || ($dbData['sources'] ?? null) === 'database') {
+            Cache::put($cacheKey, $dbData, now()->addHours(6));
 
-        if ($response->success) {
-            Cache::put($cacheKey, $response->data, now()->addMinutes(10));
-            return $response;
+            // Tahan penarikan API 20 menit; lihat SiakangMahasiswaAktifService.
+            Cache::put($staleFlagKey, true, now()->addMinutes(20));
+            return new ApiResponse(success: true, status: 200, message: 'Data mahasiswa lulus', data: $dbData);
         }
 
-        $fallbackData = $this->hasilFallbackLulusanData($params);
-        return new ApiResponse(
-            success: true,
-            status: 200,
-            message: 'Data dari fallback lokal',
-            data: $fallbackData,
-        );
+        // Cold start — DB juga kosong. API tidak pernah ditunggu di dalam request:
+        // penarikan dijadwalkan setelah response dikirim. Sebelumnya panggilan ini
+        // menunggu hingga timeout 15 detik, dan karena satu halaman memanggilnya
+        // untuk beberapa semester, totalnya menembus batas 30 detik PHP.
+        $this->deferApiRefresh($cacheKey, $staleFlagKey, $params);
+
+        return new ApiResponse(success: true, status: 200, message: 'Data mahasiswa lulus', data: $dbData);
+    }
+
+    private function deferApiRefresh(string $cacheKey, string $staleFlagKey, array $params): void
+    {
+        if (!function_exists('defer')) {
+            return;
+        }
+
+        defer(function () use ($staleFlagKey, $params) {
+            // PHP tidak dapat menembus Cloudflare, jadi penarikan dialihkan ke
+            // penarik Chromium lokal (lihat SourceRevalidator). Semester wajib
+            // dikirim karena skrip penarik menarik data per semester.
+            app(\App\Services\Integrations\SourceRevalidator::class)->trigger('siakang.lulusan', [
+                'semester' => (string) ($params['semester'] ?? ''),
+            ]);
+
+            // Reset fresh flag terlepas dari hasil penarikan, berlaku sesuai config
+            Cache::put($staleFlagKey, true, now()->addMinutes((int) config('satudata.swr.fresh_minutes', 20)));
+        });
+    }
+
+    /**
+     * Rentang tanggal satu semester (Gasal: 1 Agustus - 31 Januari, Genap:
+     * 1 Februari - 31 Juli), dipakai untuk menyaring tanggal lulus pada payload.
+     *
+     * @return array{0: string, 1: string}
+     */
+    private function rentangTanggalSemester(string $kodeSemester): array
+    {
+        $tahun = (int) substr($kodeSemester, 0, 4);
+        $jenis = substr($kodeSemester, -1);
+        $tahunBerikut = $tahun + 1;
+
+        if ($tahun === 0) {
+            return ['1970-01-01', '1970-01-01'];
+        }
+
+        return $jenis === '1'
+            ? ["{$tahun}-08-01", "{$tahunBerikut}-01-31"]
+            : ["{$tahunBerikut}-02-01", "{$tahunBerikut}-07-31"];
     }
 
     private function hasilFallbackLulusanData(array $params = []): array
     {
         $parameter = $params;
 
-        $factor = 1.0;
         $semester = (string)($parameter['semester'] ?? '');
-        if (!empty($semester) && strlen($semester) >= 5) {
-            $year = (int)substr($semester, 0, 4);
-            $type = (int)substr($semester, 4, 1);
-            if ($year === 2025) {
-                $factor = $type === 1 ? 0.985 : 1.0;
-            } elseif ($year === 2024) {
-                $factor = $type === 1 ? 0.955 : 0.940;
-            } else {
-                $factor = 0.925;
-            }
+
+        // Utamakan angka hasil tarikan API yang tersimpan di kolom
+        // (tabel siakang_semester_stats diisi scripts/sync-siakang-stat.php).
+        $dariApi = \Illuminate\Support\Facades\DB::table('siakang_semester_stats')
+            ->where('semester', $semester)
+            ->where('jenis', 'lulus')
+            ->get();
+
+        if (!$dariApi->isEmpty()) {
+            $detailProdi = $dariApi->map(fn ($baris) => [
+                'prodi_id' => (string) $baris->prodi_id,
+                'kode_prodi' => (string) $baris->kode_prodi,
+                'nama_prodi' => (string) $baris->nama_prodi,
+                'jenjang' => (string) $baris->jenjang,
+                'fakultas' => $baris->fakultas,
+                'jumlah_mahasiswa_lulus' => (int) $baris->jumlah,
+            ])->all();
+
+            $totalLulusApi = (int) $dariApi->sum('jumlah');
+
+            return [
+                'total_mahasiswa_lulus' => $totalLulusApi,
+                'total' => $totalLulusApi,
+                'detail_per_fakultas' => $dariApi->groupBy('fakultas')->map(fn ($items, $namaFakultas) => [
+                    'nama_fakultas' => $namaFakultas !== '' ? $namaFakultas : '-',
+                    'jumlah_mahasiswa_lulus' => (int) $items->sum('jumlah'),
+                ])->values()->all(),
+                'detail_per_prodi' => $detailProdi,
+                'sources' => 'api',
+            ];
         }
+
+        [$awalSemester, $akhirSemester] = $this->rentangTanggalSemester($semester);
 
         try {
             $prodiList = \Illuminate\Support\Facades\DB::table('prodis')->get();
@@ -79,79 +151,51 @@ class SiakangLulusanService extends AbstractApiClient
             foreach ($prodiList as $p) {
                 $prodiMap[$p->id] = [
                     'nama_prodi' => $p->nama_prodi,
-                    'jenjang' => strtoupper($p->jenjang ?? 'S1'),
-                    'fakultas' => 'Fakultas UNTIRTA',
+                    'jenjang'    => strtoupper($p->jenjang ?? 'S1'),
                 ];
             }
 
-            $lulusans = \Illuminate\Support\Facades\DB::table('mahasiswas')
-                ->select('prodi_id')
-                ->whereNotNull('payload')
-                ->where(function ($q) {
-                    $q->where('payload', 'like', '%"tanggal_lulus": "2%')
-                      ->orWhere('payload', 'like', '%"no_ijazah": "%')
-                      ->orWhere('payload', 'like', '%"jenis_keluar_id": "%');
-                })
+            // Hitung lulusan per prodi dari kolom tanggal berindeks `lulus_pada`
+            // (diisi dari payload saat sinkronisasi). Baris tanpa tanggal lulus
+            // dianggap belum diketahui, jadi tidak dihitung.
+            $counts = \Illuminate\Support\Facades\DB::table('mahasiswas')
+                ->select('prodi_id', \Illuminate\Support\Facades\DB::raw('count(*) as total'))
+                ->whereBetween('lulus_pada', [$awalSemester, $akhirSemester])
+                ->groupBy('prodi_id')
                 ->get();
 
             $fakultasCounts = [];
-            $prodiCounts = [];
+            $detailProdi    = [];
 
-            foreach ($lulusans as $m) {
-                $pInfo = $prodiMap[$m->prodi_id] ?? [
+            foreach ($counts as $row) {
+                $pInfo = $prodiMap[$row->prodi_id] ?? [
                     'nama_prodi' => 'Program Studi Lainnya',
-                    'jenjang' => 'S1',
-                    'fakultas' => 'Fakultas UNTIRTA',
+                    'jenjang'    => 'S1',
                 ];
 
                 $pName = $pInfo['nama_prodi'];
-                if (stripos($pName, 'Pendidikan') !== false || stripos($pName, 'FKIP') !== false) {
-                    $namaFak = 'Fakultas Keguruan dan Ilmu Pendidikan';
-                } elseif (stripos($pName, 'Teknik') !== false || stripos($pName, 'Informatika') !== false) {
-                    $namaFak = 'Fakultas Teknik';
-                } elseif (stripos($pName, 'Ekonomi') !== false || stripos($pName, 'Manajemen') !== false || stripos($pName, 'Akuntansi') !== false) {
-                    $namaFak = 'Fakultas Ekonomi dan Bisnis';
-                } elseif (stripos($pName, 'Hukum') !== false) {
-                    $namaFak = 'Fakultas Hukum';
-                } elseif (stripos($pName, 'Pertanian') !== false || stripos($pName, 'Pangan') !== false || stripos($pName, 'Perikanan') !== false) {
-                    $namaFak = 'Fakultas Pertanian';
-                } elseif (stripos($pName, 'Sosial') !== false || stripos($pName, 'Komunikasi') !== false || stripos($pName, 'Administrasi') !== false) {
-                    $namaFak = 'Fakultas Ilmu Sosial dan Ilmu Politik';
-                } elseif (stripos($pName, 'Kedokteran') !== false || stripos($pName, 'Keperawatan') !== false || stripos($pName, 'Gizi') !== false) {
-                    $namaFak = 'Fakultas Kedokteran dan Ilmu Kesehatan';
-                } else {
-                    $namaFak = 'Pascasarjana';
-                }
+                $namaFak = $this->namaFakultasDariProdi($pName);
+                $jumlah = (int) $row->total;
 
-                if (!isset($fakultasCounts[$namaFak])) {
-                    $fakultasCounts[$namaFak] = 0;
-                }
-                $fakultasCounts[$namaFak]++;
+                if ($jumlah <= 0) continue;
 
-                if (!isset($prodiCounts[$pName])) {
-                    $prodiCounts[$pName] = [
-                        'prodi_id' => $m->prodi_id,
-                        'nama_prodi' => $pName,
-                        'jenjang' => $pInfo['jenjang'],
-                        'fakultas' => $namaFak,
-                        'jumlah_mahasiswa_lulus' => 0,
-                    ];
-                }
-                $prodiCounts[$pName]['jumlah_mahasiswa_lulus']++;
+                $fakultasCounts[$namaFak] = ($fakultasCounts[$namaFak] ?? 0) + $jumlah;
+
+                $detailProdi[] = [
+                    'prodi_id' => $row->prodi_id,
+                    'nama_prodi' => $pName,
+                    'jenjang' => $pInfo['jenjang'],
+                    'fakultas' => $namaFak,
+                    'jumlah_mahasiswa_lulus' => $jumlah,
+                ];
             }
 
             $detailFakultas = [];
             foreach ($fakultasCounts as $namaFak => $count) {
                 $detailFakultas[] = [
                     'nama_fakultas' => $namaFak,
-                    'jumlah_mahasiswa_lulus' => (int)round($count * $factor),
+                    'jumlah_mahasiswa_lulus' => $count,
                 ];
-            }
-
-            $detailProdi = [];
-            foreach ($prodiCounts as $pData) {
-                $pData['jumlah_mahasiswa_lulus'] = (int)round($pData['jumlah_mahasiswa_lulus'] * $factor);
-                $detailProdi[] = $pData;
             }
 
             $totalLulus = array_sum(array_column($detailFakultas, 'jumlah_mahasiswa_lulus'));
@@ -161,6 +205,10 @@ class SiakangLulusanService extends AbstractApiClient
                 'total' => $totalLulus,
                 'detail_per_fakultas' => $detailFakultas,
                 'detail_per_prodi' => array_values($detailProdi),
+                // Penanda bahwa angkanya sudah dijawab database (boleh nol). Tanpa ini
+                // pemanggil menganggapnya "belum ada data" dan menjadwalkan penarikan
+                // API yang tidak perlu.
+                'sources' => 'database',
             ];
         } catch (\Throwable $e) {
             return [
@@ -171,6 +219,33 @@ class SiakangLulusanService extends AbstractApiClient
             ];
         }
     }
+
+    private function namaFakultasDariProdi(string $pName): string
+    {
+        if (stripos($pName, 'Pendidikan') !== false || stripos($pName, 'FKIP') !== false) {
+            return 'Fakultas Keguruan dan Ilmu Pendidikan';
+        }
+        if (stripos($pName, 'Teknik') !== false || stripos($pName, 'Informatika') !== false) {
+            return 'Fakultas Teknik';
+        }
+        if (stripos($pName, 'Ekonomi') !== false || stripos($pName, 'Manajemen') !== false || stripos($pName, 'Akuntansi') !== false) {
+            return 'Fakultas Ekonomi dan Bisnis';
+        }
+        if (stripos($pName, 'Hukum') !== false) {
+            return 'Fakultas Hukum';
+        }
+        if (stripos($pName, 'Pertanian') !== false || stripos($pName, 'Pangan') !== false || stripos($pName, 'Perikanan') !== false) {
+            return 'Fakultas Pertanian';
+        }
+        if (stripos($pName, 'Sosial') !== false || stripos($pName, 'Komunikasi') !== false || stripos($pName, 'Administrasi') !== false) {
+            return 'Fakultas Ilmu Sosial dan Ilmu Politik';
+        }
+        if (stripos($pName, 'Kedokteran') !== false || stripos($pName, 'Keperawatan') !== false || stripos($pName, 'Gizi') !== false) {
+            return 'Fakultas Kedokteran dan Ilmu Kesehatan';
+        }
+        return 'Pascasarjana';
+    }
+
 
     /**
      * Ambil daftar mahasiswa lulus (paginated, cached).
@@ -217,6 +292,10 @@ class SiakangLulusanService extends AbstractApiClient
             if (class_exists(\App\Models\Mahasiswa::class) && \App\Models\Mahasiswa::count() > 0) {
                 $query = \App\Models\Mahasiswa::with('prodi');
 
+                // Daftar ini daftar lulusan, jadi baris tanpa `lulus_pada` tidak ikut
+                // (dulu semua mahasiswa terdaftar di sini).
+                $query->whereNotNull('lulus_pada');
+
                 if ($search !== '') {
                     $query->where(function ($q) use ($search) {
                         $q->where('nama', 'like', "%{$search}%")
@@ -236,44 +315,28 @@ class SiakangLulusanService extends AbstractApiClient
                 }
 
                 if ($tahunLulus !== '') {
-                    $thnInt = (int)$tahunLulus;
-                    $query->where(function ($q) use ($tahunLulus, $thnInt) {
-                        $q->where('angkatan', (string)($thnInt - 4))
-                          ->orWhere('angkatan', (string)($thnInt - 3));
-                    });
+                    // Filter tahun lulus memakai kolom `lulus_pada` (hasil sync). Dulu
+                    // di-approximate dari angkatan (tahun - 4 / - 3), sehingga baris yang
+                    // tampil bisa bukan lulusan tahun yang diminta.
+                    $query->whereBetween('lulus_pada', [$tahunLulus . '-01-01', $tahunLulus . '-12-31']);
                 }
 
                 $total = $query->count();
                 $items = $query->skip(($page - 1) * $limit)->take($limit)->get();
 
                 $mappedItems = $items->map(function ($mhs) {
-                    $tglLulus = data_get($mhs->payload, 'tanggal_lulus') 
-                        ?? data_get($mhs->payload, 'tanggal_ijazah');
-
-                    if (!$tglLulus) {
-                        $tahunMasuk = (int)($mhs->angkatan ?? (substr($mhs->tanggal_masuk ?? '', 0, 4) ?: 2021));
-                        $jenjang = strtolower((string)($mhs->jenjang_id ?? data_get($mhs->payload, 'jenjang_id') ?? 's1'));
-                        $masaStudi = match($jenjang) { 'd3' => 3, 's2' => 2, 's3' => 3, default => 4 };
-                        $thnLulusCalculated = $tahunMasuk + $masaStudi;
-
-                        $bulan = '08';
-                        $tgl = '20';
-                        if ($mhs->tanggal_masuk && strlen($mhs->tanggal_masuk) >= 10) {
-                            $bulan = substr($mhs->tanggal_masuk, 5, 2);
-                            $tgl = substr($mhs->tanggal_masuk, 8, 2);
-                        }
-                        $tglLulus = $thnLulusCalculated . '-' . $bulan . '-' . $tgl;
-                    }
-
                     return [
                         'nim' => $mhs->nim,
                         'nama' => $mhs->nama,
                         'prodi' => [
-                            'nama_prodi' => $mhs->prodi->nama_prodi ?? 'Ilmu Hukum',
-                            'kode_prodi' => $mhs->prodi->kode_prodi ?? 'HKM',
+                            // Nama/kode prodi dari relasi `prodis`; tanpa tebakan.
+                            'nama_prodi' => $mhs->prodi->nama_prodi ?? '-',
+                            'kode_prodi' => $mhs->prodi->kode_prodi ?? '-',
                         ],
-                        'angkatan' => (int)($mhs->angkatan ?? 2025),
-                        'tanggal_lulus' => $tglLulus,
+                        'angkatan' => (int) ($mhs->angkatan ?? 0),
+                        // Tanggal lulus dari kolom `lulus_pada`; bila belum ada tampil
+                        // kosong, tidak dihitung dari angkatan + masa studi.
+                        'tanggal_lulus' => $mhs->lulus_pada,
                     ];
                 })->toArray();
 
